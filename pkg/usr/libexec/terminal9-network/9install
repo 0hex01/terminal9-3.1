@@ -1,0 +1,47 @@
+#!/bin/sh
+# 9install — extract a .deb inside the sandbox without installing it.
+# dpkg -i needs real root, which the sandbox does not have; extraction does
+# not. Payloads land under /work and disappear when the sandbox exits.
+set -eu
+
+usage() {
+    echo "Usage: 9install [-o DIR] file.deb" >&2
+    echo "Extracts the package payload into DIR (default: /work/<package-name>)." >&2
+    exit 2
+}
+
+out=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) [ $# -ge 2 ] || usage; out="$2"; shift 2 ;;
+        -*) usage ;;
+        *) break ;;
+    esac
+done
+[ $# -eq 1 ] || usage
+
+deb="$1"
+[ -f "$deb" ] || { echo "9install: no such file: $deb" >&2; exit 1; }
+command -v dpkg-deb >/dev/null 2>&1 || {
+    echo "9install: dpkg-deb not found in this sandbox" >&2; exit 1; }
+
+name=$(basename "$deb" .deb)
+[ -n "$out" ] || out="/work/$name"
+mkdir -p "$out"
+dpkg-deb -x "$deb" "$out"
+
+echo "Extracted $deb -> $out"
+echo
+echo "Top-level contents:"
+ls -A "$out" | sed 's/^/  /'
+
+bins=$(find "$out" -type f \( -path '*/bin/*' -o -path '*/sbin/*' \) 2>/dev/null | head -20)
+if [ -n "$bins" ]; then
+    first=$(printf '%s\n' "$bins" | head -1)
+    echo
+    echo "Executables (run with full path):"
+    printf '%s\n' "$bins" | sed 's/^/  /'
+    echo
+    echo "If a binary fails to find its libraries, try:"
+    echo "  LD_LIBRARY_PATH=$out/usr/lib:$out/lib:$out/usr/lib/x86_64-linux-gnu \"$first\""
+fi

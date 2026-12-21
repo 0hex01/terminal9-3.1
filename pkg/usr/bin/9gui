@@ -1,0 +1,23 @@
+#!/bin/sh
+# 9gui — run a program outside this pane's network cgroup.
+#
+# Every Terminal9 pane lives in a cgroup (terminal9/pane_*) whose nftables
+# rules queue outbound connections for approval and drop inbound ones. That
+# is correct for shell children, but GUI apps and the local servers they
+# spawn (e.g. a VLC instance serving its :8090 remote) need to accept
+# connections like normal desktop programs. systemd-run --user --scope moves
+# the whole process tree into a transient scope under the user manager,
+# outside the pane cgroup, while keeping the pane's environment (DISPLAY,
+# DBUS, tokens) intact.
+set -eu
+
+if [ $# -lt 1 ]; then
+    echo "Usage: 9gui <command> [args...]" >&2
+    echo "Runs the program outside this pane's network cgroup so it can" >&2
+    echo "accept inbound connections like a normal desktop app." >&2
+    exit 2
+fi
+
+unit="t9gui-$(date +%s%N)-$$"
+exec systemd-run --user --scope --quiet --collect \
+    --unit "$unit" -- "$@"

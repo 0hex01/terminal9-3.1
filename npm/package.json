@@ -1,0 +1,46 @@
+{
+  "name": "@0hex01/terminal9",
+  "version": "3.1.0",
+  "description": "A security-hardened Linux terminal emulator",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0hex01/terminal9-3.0.git"
+  },
+  "homepage": "https://terminal9.neocities.org",
+  "bugs": {
+    "url": "https://github.com/0hex01/terminal9-3.0/issues"
+  },
+  "keywords": [
+    "terminal",
+    "terminal-emulator",
+    "gtk",
+    "vte",
+    "sandbox",
+    "linux"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "terminal9_3.1_amd64.deb",
+    "README.md",
+    "ABI_PLUGIN.md",
+    "PLUGINS.md",
+    "RAM.md",
+    "VM.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org",
+    "access": "public"
+  },
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "author": "0hex01 <0hex01@primarymail.org>"
+}

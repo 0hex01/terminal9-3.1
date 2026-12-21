@@ -1,0 +1,383 @@
+#!/usr/bin/python3 -I
+"""Browse unified Terminal9 history and persistently delete entries."""
+import curses
+import fcntl
+import hashlib
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import termios
+
+if os.environ.get("TERMINAL9_RAM_SESSION") == "1":
+    print("9history is unavailable in RAM mode; this shell's history is memory-only.")
+    raise SystemExit(0)
+
+HELPER = "/usr/libexec/terminal9-network/history-helper"
+LEGACY_LIMIT = 16 * 1024 * 1024
+CLEAR_ALL = "clear-all"
+
+LEGACY_EXPORT = r'''
+set +H
+HISTSIZE=-1
+HISTFILESIZE=-1
+builtin history -c
+builtin history -r -- "$1" || exit 1
+last=$(HISTTIMEFORMAT= builtin history 1)
+if [[ $last =~ ^[[:blank:]]*([0-9]+)[*[:blank:]]+[[:blank:]] ]]; then
+    count=${BASH_REMATCH[1]}
+else
+    count=0
+fi
+((count <= 100000)) || exit 2
+for ((i=1; i<=count; i++)); do
+    entry=$(HISTTIMEFORMAT= builtin history -p "!$i"; printf .) || exit 3
+    entry=${entry%$'\n'.}
+    [[ $entry ]] && printf '%s\0' "$entry"
+done
+'''
+
+
+def stop_session(proc):
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait()
+
+
+def read_legacy_history(path):
+    if not path or path == "/dev/null":
+        return [], None
+    path = os.path.abspath(path)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return [], None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                info.st_nlink != 1 or info.st_size > LEGACY_LIMIT):
+            raise RuntimeError("Legacy history file is unsafe or too large")
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        raw = bytearray()
+        while True:
+            part = os.read(fd, 65536)
+            if not part:
+                break
+            raw.extend(part)
+            if len(raw) > LEGACY_LIMIT:
+                raise RuntimeError("Legacy history file is too large")
+        digest = hashlib.sha256(raw).digest()
+        metadata = {
+            "path": path,
+            "device": info.st_dev,
+            "inode": info.st_ino,
+            "digest": digest,
+            "size": len(raw),
+        }
+        if not raw:
+            return [], metadata
+        history_fd = os.memfd_create("terminal9-history-import", os.MFD_CLOEXEC)
+        try:
+            view = memoryview(raw)
+            while view:
+                view = view[os.write(history_fd, view):]
+            os.lseek(history_fd, 0, os.SEEK_SET)
+            exported = subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", "-c", LEGACY_EXPORT,
+                 "terminal9-history-export", f"/proc/self/fd/{history_fd}"],
+                pass_fds=(history_fd,), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=15, env={"LC_ALL": "C"})
+        finally:
+            os.close(history_fd)
+        if exported.returncode:
+            raise RuntimeError("Could not parse the legacy Bash history file")
+        parts = exported.stdout.split(b"\0")
+        if parts[-1] != b"":
+            raise RuntimeError("Legacy history export was incomplete")
+        entries = parts[:-1]
+        if any(not entry or len(entry) > 1024 * 1024 for entry in entries):
+            raise RuntimeError("Legacy history contains an invalid entry")
+        return entries, metadata
+    finally:
+        if "raw" in locals():
+            raw[:] = b"\0" * len(raw)
+        os.close(fd)
+
+
+def clear_legacy_history(metadata):
+    if not metadata:
+        return False
+    flags = os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(metadata["path"], flags)
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                info.st_nlink != 1 or info.st_dev != metadata["device"] or
+                info.st_ino != metadata["inode"]):
+            return False
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        raw = bytearray()
+        while True:
+            part = os.read(fd, 65536)
+            if not part:
+                break
+            raw.extend(part)
+            if len(raw) > LEGACY_LIMIT:
+                return False
+        if hashlib.sha256(raw).digest() != metadata["digest"]:
+            return False
+        os.ftruncate(fd, 0)
+        os.fchmod(fd, 0o600)
+        os.fsync(fd)
+        return True
+    except OSError:
+        return False
+    finally:
+        if "raw" in locals():
+            raw[:] = b"\0" * len(raw)
+        os.close(fd)
+
+
+def unlock(binary):
+    if os.environ.get("TERMINAL9_HISTORY_SESSION_ACTIVE") != "1":
+        raise RuntimeError("Authenticate to Terminal9 history in this pane first")
+    proc = subprocess.Popen([binary, "--history-edit-session"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    token = proc.stdout.readline().strip()
+    if not re.fullmatch(b"[0-9a-f]{32}", token):
+        stop_session(proc)
+        raise RuntimeError("Could not start the encrypted history session")
+    sudo = shutil.which("sudo") or "/usr/bin/sudo"
+    subprocess.run([sudo, "-K"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    probe = subprocess.run([sudo, "-kn", "--", HELPER], input=b"",
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if probe.returncode == 0:
+        stop_session(proc)
+        raise RuntimeError("Passwordless sudo is refused; history stays locked")
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    changed = termios.tcgetattr(fd)
+    changed[3] |= termios.ISIG
+    changed[6][termios.VINTR] = b"\x1b"
+    termios.tcsetattr(fd, termios.TCSANOW, changed)
+    try:
+        auth = subprocess.run(
+            [sudo, "-k", "-p",
+             "Unlock Terminal9 history (press Esc to cancel; sudo password): ",
+             "--", HELPER],
+            input=token + b"\n", stdout=subprocess.DEVNULL)
+    except BaseException:
+        stop_session(proc)
+        raise
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, old)
+    if auth.returncode:
+        stop_session(proc)
+        raise RuntimeError("History unlock cancelled or failed")
+    proc.stdin.write(b"!")
+    proc.stdin.flush()
+    count_line = proc.stdout.readline()
+    if not count_line.strip().isdigit():
+        stop_session(proc)
+        raise RuntimeError("Could not read encrypted history")
+    entries = []
+    for _ in range(int(count_line)):
+        chunks = bytearray()
+        while True:
+            c = proc.stdout.read(1)
+            if not c:
+                stop_session(proc)
+                raise RuntimeError("History session ended unexpectedly")
+            if c == b"\0":
+                break
+            chunks.extend(c)
+        entries.append(bytes(chunks))
+    return proc, entries
+
+
+def display_entry(raw):
+    text = raw.decode("utf-8", "replace")
+    return "".join("\\n" if c == "\n" else " " if c == "\t" else
+                   c if c.isprintable() else "?" for c in text)
+
+
+def browse(stdscr, entries, sources, migration_pending):
+    stdscr.keypad(True)
+    removed = set()
+    undo = []
+    visible = list(range(len(entries)))
+    selected = max(0, len(visible) - 1)
+    message = ("Legacy plaintext found: s migrates  c clears all  q cancels."
+               if migration_pending else
+               "Up/Down scroll  d delete  u undo  s save  c clear all  q quit")
+    while True:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        shown = [i for i in visible if i not in removed]
+        if not shown:
+            message = ("No commands parsed. Press s to migrate or c to clear all."
+                       if migration_pending else "No entries. Press c to clear all or q to quit.")
+        selected = min(selected, max(0, len(shown) - 1))
+        start = max(0, min(selected - height // 2, max(0, len(shown) - (height - 2))))
+        for row, index in enumerate(shown[start:start + max(0, height - 2)]):
+            mark = curses.A_REVERSE if start + row == selected else curses.A_NORMAL
+            line = f"{index + 1:>6} [{sources[index]:6}] {display_entry(entries[index])}"
+            stdscr.addnstr(row, 0, line, max(0, width - 1), mark)
+        footer = f"{len(shown)} entries | {len(removed)} marked for deletion"
+        stdscr.addnstr(height - 2, 0, footer, max(0, width - 1), curses.A_DIM)
+        stdscr.addnstr(height - 1, 0, message, max(0, width - 1), curses.A_BOLD)
+        stdscr.refresh()
+        key = stdscr.getch()
+        if key in (ord("q"), 27):
+            return None
+        if key in (curses.KEY_UP, ord("k")):
+            selected = max(0, selected - 1)
+        elif key in (curses.KEY_DOWN, ord("j")):
+            selected = min(max(0, len(shown) - 1), selected + 1)
+        elif key == curses.KEY_NPAGE:
+            selected = min(max(0, len(shown) - 1), selected + max(1, height - 3))
+        elif key == curses.KEY_PPAGE:
+            selected = max(0, selected - max(1, height - 3))
+        elif key == ord("c"):
+            prompt = "Clear ALL encrypted and legacy history permanently? Press y to confirm."
+            stdscr.addnstr(height - 1, 0, prompt, max(0, width - 1), curses.A_BOLD)
+            stdscr.refresh()
+            if stdscr.getch() == ord("y"):
+                return CLEAR_ALL
+            message = "Clear-all cancelled."
+        elif key == ord("d") and shown:
+            index = shown[selected]
+            removed.add(index)
+            undo.append(index)
+            selected = min(selected, max(0, len(shown) - 2))
+            message = "Marked for deletion. Press s to save or u to undo."
+        elif key == ord("u") and undo:
+            removed.discard(undo.pop())
+            message = "Last deletion restored."
+        elif key == ord("s"):
+            if not removed and not migration_pending:
+                return []
+            if migration_pending:
+                prompt = (f"Encrypt remaining legacy history and clear its plaintext file; "
+                          f"exclude secret-like entries; delete {len(removed)} marked? Press y.")
+            else:
+                prompt = f"Delete {len(removed)} saved entr(y/ies)? Press y to confirm."
+            stdscr.addnstr(height - 1, 0,
+                           prompt,
+                           max(0, width - 1), curses.A_BOLD)
+            stdscr.refresh()
+            if stdscr.getch() == ord("y"):
+                return sorted(removed)
+            message = "Save cancelled."
+
+
+def main():
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print("9history: run from an interactive Terminal9 pane", file=sys.stderr)
+        return 1
+    binary = (os.environ.get("TERMINAL9_HISTORY_BIN") or
+              shutil.which("terminal9") or "/usr/bin/terminal9")
+    proc = None
+    try:
+        proc, encrypted_entries = unlock(binary)
+        legacy_entries, legacy_metadata = read_legacy_history(
+            os.environ.get("TERMINAL9_LEGACY_HISTORY_FILE", ""))
+        migration_pending = bool(legacy_metadata and legacy_metadata["size"])
+        entries = legacy_entries + encrypted_entries
+        sources = (["legacy"] * len(legacy_entries) +
+                   ["encrypted"] * len(encrypted_entries))
+        selection = curses.wrapper(browse, entries, sources, migration_pending)
+        if selection is None:
+            proc.stdin.write(b"Q")
+            print("History unchanged.")
+        elif selection == CLEAR_ALL:
+            if migration_pending:
+                proc.stdin.write(b"R0\n")
+                proc.stdin.flush()
+                reply = proc.stdout.readline().decode("ascii", "replace").strip()
+                if reply.startswith("OK "):
+                    if clear_legacy_history(legacy_metadata):
+                        print("All history cleared; legacy plaintext file cleared.")
+                    else:
+                        print("Encrypted history was cleared, but the legacy file changed or could not be cleared.")
+                    print("Open a new pane to refresh its history and line numbers.")
+                elif reply == "CHANGED":
+                    print("History changed in another pane; nothing was cleared. Run 9history again.")
+                else:
+                    print("Clear all failed; the legacy plaintext file was left unchanged.")
+            elif encrypted_entries:
+                indices = ",".join(str(i) for i in range(len(encrypted_entries)))
+                proc.stdin.write(b"D" + indices.encode() + b"\n")
+                proc.stdin.flush()
+                reply = proc.stdout.readline().decode("ascii", "replace").strip()
+                if reply == "OK":
+                    print("All saved history entries were cleared.")
+                    print("Open a new pane to refresh its history and line numbers.")
+                elif reply == "CHANGED":
+                    print("History changed in another pane; newer entries were preserved.")
+                else:
+                    print("Clear all failed; saved history is unchanged.")
+            else:
+                proc.stdin.write(b"Q")
+                print("History is already empty.")
+        elif not selection and not migration_pending:
+            proc.stdin.write(b"Q")
+            print("No changes to save.")
+        elif migration_pending:
+            replacement = [entry for i, entry in enumerate(entries) if i not in selection]
+            proc.stdin.write(b"R" + str(len(replacement)).encode() + b"\n")
+            for entry in replacement:
+                proc.stdin.write(entry + b"\0")
+            proc.stdin.flush()
+            reply = proc.stdout.readline().decode("ascii", "replace").strip()
+            if reply.startswith("OK "):
+                filtered = int(reply.split(" ", 1)[1])
+                if clear_legacy_history(legacy_metadata):
+                    print("Legacy history encrypted and plaintext file cleared.")
+                else:
+                    print("History was encrypted, but the legacy file changed or could not be cleared.")
+                print("Open a new pane to refresh its history and line numbers.")
+                if filtered:
+                    print(f"Excluded {filtered} secret-like entries from encrypted history.")
+            elif reply == "CHANGED":
+                print("History changed in another pane; nothing was migrated. Run 9history again.")
+            else:
+                print("History update failed; the legacy plaintext file was left unchanged.")
+        else:
+            proc.stdin.write(b"D" + ",".join(map(str, selection)).encode() + b"\n")
+            proc.stdin.flush()
+            reply = proc.stdout.readline().decode("ascii", "replace").strip()
+            if reply == "OK":
+                print(f"Deleted {len(selection)} saved history entr(y/ies).")
+                print("Open a new pane to refresh its history and line numbers.")
+            elif reply == "CHANGED":
+                print("History changed in another pane; no entries were deleted. Run 9history again.")
+            else:
+                print("History update failed; saved history is unchanged.")
+        proc.stdin.close()
+        return proc.wait(timeout=10)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"9history: {exc}", file=sys.stderr)
+        if proc:
+            proc.kill()
+            proc.wait()
+        return 1
+    except KeyboardInterrupt:
+        if proc:
+            try:
+                proc.stdin.write(b"Q")
+                proc.stdin.close()
+            except OSError:
+                pass
+            proc.wait(timeout=5)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

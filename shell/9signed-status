@@ -1,0 +1,85 @@
+#!/usr/bin/python3 -I
+import fcntl
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+
+custom = os.getenv('TERMINAL9_SIGNED_POLICY_DIR')
+policy = Path(custom or '/var/lib/terminal9/security')
+marker = policy / 'unsigned-enforcement.disabled'
+status_dir = policy.parent if custom else Path('/var/lib/terminal9-status')
+status = status_dir / 'signed'
+
+
+def current_state():
+    try:
+        marker.stat()
+    except FileNotFoundError:
+        return 'enabled'
+    return 'disabled'
+
+
+def publish():
+    policy.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    policy.mkdir(mode=0o700, exist_ok=True)
+    if not custom:
+        status_dir.mkdir(mode=0o755, exist_ok=True)
+        status_dir.chmod(0o755)
+    lock = os.open(policy, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = current_state()
+        with tempfile.NamedTemporaryFile(mode='w', dir=status.parent, delete=False) as out:
+            try:
+                out.write(state + '\n')
+                out.flush()
+                os.fchmod(out.fileno(), 0o644)
+                os.replace(out.name, status)
+            finally:
+                Path(out.name).unlink(missing_ok=True)
+    finally:
+        os.close(lock)
+
+
+def trusted_owner(source, info):
+    if info.st_uid == 0:
+        return True
+    # Bubblewrap maps only the pane user. The read-only host status mount
+    # then reports root as the kernel overflow UID.
+    if custom or os.getenv('TERMINAL9_SANDBOX') != '1':
+        return False
+    mapping = Path('/proc/self/uid_map').read_text().split()
+    if len(mapping) != 3 or mapping[2] != '1' or mapping[0] == '0':
+        return False
+    overflow = int(Path('/proc/sys/kernel/overflowuid').read_text())
+    return (info.st_uid == overflow and status_dir.stat().st_uid == overflow
+            and os.fstatvfs(source.fileno()).f_flag & os.ST_RDONLY)
+
+
+def public_state():
+    try:
+        with status.open('rb') as source:
+            info = os.fstat(source.fileno())
+            if trusted_owner(source, info) and stat.S_ISREG(info.st_mode) and not info.st_mode & 0o022:
+                value = source.read(16)
+                if value in (b'enabled\n', b'disabled\n'):
+                    return value.decode().strip()
+    except OSError:
+        pass
+    print('unknown')
+    sys.exit(1)
+
+
+if sys.argv[1:] == ['--refresh'] and os.geteuid() == 0:
+    publish()
+elif len(sys.argv) != 1:
+    sys.exit('Usage: 9signed-status')
+elif os.geteuid() == 0 or custom:
+    try:
+        print(current_state())
+    except PermissionError:
+        print(public_state())
+else:
+    print(public_state())

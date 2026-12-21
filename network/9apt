@@ -1,0 +1,67 @@
+#!/bin/sh
+# 9apt — fetch Debian packages and their dependencies into the sandbox share
+# folder without installing anything. The sandbox has no root and an empty
+# /var, but launch.py binds the host's apt lists read-only, so
+# 'apt-get --download-only' resolves deps and downloads .debs as the sandbox
+# user. Extract them afterwards with 9install.
+set -eu
+
+usage() {
+    echo "Usage: 9apt <package> [package ...]" >&2
+    echo "Downloads .debs (with dependencies) to /work/share/apt." >&2
+    echo "Requires network: run 9sandbox-net on first if the sandbox is offline." >&2
+    exit 2
+}
+
+[ -n "${TERMINAL9_SANDBOX:-}" ] || {
+    echo "9apt is for inside a Terminal9 sandbox; on the host use 'apt download <pkg>' instead." >&2
+    exit 1
+}
+[ $# -ge 1 ] || usage
+for arg in "$@"; do
+    case "$arg" in
+        -*) echo "9apt: package names may not start with '-': $arg" >&2; exit 2 ;;
+    esac
+done
+
+dest="${TERMINAL9_SHARE:-/work/share}/apt"
+mkdir -p "$dest"
+
+# --download-only never unpacks or runs maintainer scripts; NoLocking avoids
+# lock files under the read-only bound lists; Archives points at the writable
+# share folder so .debs persist with the workspace.
+# Resolve unversioned requests from repository metadata. A locally built
+# host version may be newer than every archive in the configured sources.
+# Keep the real installed list for dependency resolution below.
+for arg in "$@"; do
+    shift
+    case "$arg" in
+        *=*|*/*) ;;
+        *)
+            candidate=$(LC_ALL=C apt-cache -o Dir::State::status=/dev/null policy "$arg" |
+                sed -n 's/^[[:space:]]*Candidate: //p')
+            case "$candidate" in
+                ''|'(none)') echo "9apt: no repository candidate for $arg" >&2; exit 1 ;;
+            esac
+            arg="$arg=$candidate" ;;
+    esac
+    set -- "$@" "$arg"
+done
+apt-get --download-only --reinstall --allow-downgrades install -y \
+    -o Debug::NoLocking=true \
+    -o "Dir::Cache::Archives=$dest" \
+    "$@"
+
+# APT can exit successfully when the installed version has no download source.
+for arg in "$@"; do
+    name=${arg%%[=:/]*}
+    set -- "$dest/${name}_"*.deb
+    if [ ! -f "$1" ]; then
+        echo "9apt: no archive for $arg in $dest. Check the host's APT sources and package lists." >&2
+        exit 1
+    fi
+done
+
+echo
+echo "Downloaded packages are in $dest"
+echo "Extract one with:  9install $dest/<name>.deb"

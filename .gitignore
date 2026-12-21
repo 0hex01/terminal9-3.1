@@ -1,0 +1,26 @@
+# Local builds and Debian package staging
+/shell/blesh/
+/pkg/usr/bin/terminal9
+/pkg/usr/share/terminal9/
+/tests/selection
+/tests/native-plugin-abi
+/plugins/*.so
+/tests/artifacts/
+__pycache__/
+/terminal9_*.deb
+!/terminal9_2.1_amd64.deb
+!/terminal9_2.2_amd64.deb
+!/terminal9_2.7_amd64.deb
+!/terminal9_2.8_amd64.deb
+!/terminal9_2.8.2_amd64.deb
+!/terminal9_2.8.3_amd64.deb
+!/terminal9_2.8.7_amd64.deb
+!/terminal9_2.8.9_amd64.deb
+!/terminal9_2.8.12_amd64.deb
+!/terminal9_3.1_amd64.deb
+
+# Office editor lock files
+.~lock.*#
+
+# npm auth tokens — never commit
+npm/.npmrc*

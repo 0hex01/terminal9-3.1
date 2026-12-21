@@ -1,0 +1,54 @@
+#!/bin/sh
+set -e
+case "$1" in
+  configure)
+    /usr/bin/9signed-status --refresh
+    rm -f /usr/share/terminal9/plugins/clientweb-terminal9.bash
+    /usr/sbin/setcap cap_sys_admin,cap_setpcap=ep /usr/libexec/terminal9-network/enter 2>/dev/null || \
+      echo "terminal9: warning: could not set capabilities on enter; isolated panes will not work" >&2
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl enable terminal9-network.socket 2>/dev/null || true
+    systemctl restart terminal9-network.socket 2>/dev/null || true
+    # Seed the bundled example sandbox for each regular user; never
+    # overwrite a workspace the user already has.
+    ex=/usr/share/terminal9/sandboxes/example
+    if [ -d "$ex" ]; then
+      ( getent passwd | while IFS=: read -r name _ uid gid _ home _; do
+        case "$uid" in ''|*[!0-9]*) continue;; esac
+        [ "$uid" -ge 1000 ] || continue
+        case "$home" in /home/*|/root) ;; *) continue;; esac
+        [ -d "$home" ] || continue
+        # Older installs seeded the example as root, blocking VM creation.
+        # Pin each directory and refuse symlinks during ownership repair.
+        /usr/bin/python3 -I - "$home" "$uid" "$gid" <<'PY'
+import os
+import sys
+
+home, uid, gid = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+fd = os.open(home, flags)
+if os.fstat(fd).st_uid != uid:
+    sys.exit(0)
+for component in ('.local', 'share', 'terminal9', 'sandboxes'):
+    try:
+        child = os.open(component, flags, dir_fd=fd)
+    except FileNotFoundError:
+        break
+    os.close(fd)
+    fd = child
+    if component in ('terminal9', 'sandboxes') and os.fstat(fd).st_uid == 0:
+        os.fchown(fd, uid, gid)
+PY
+        /usr/sbin/runuser -u "$name" -- /bin/sh -ec '
+          umask 077
+          mkdir -p "$1"
+          if mkdir "$1/example" 2>/dev/null; then
+            cp -R "$2/." "$1/example/"
+            chmod 700 "$1/example"
+          fi
+        ' sh "$home/.local/share/terminal9/sandboxes" "$ex"
+      done ) || true
+    fi
+    ;;
+esac
+exit 0

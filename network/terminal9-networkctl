@@ -1,0 +1,67 @@
+#!/usr/bin/python3 -I
+import os
+import socket
+import struct
+import subprocess
+import sys
+
+if len(sys.argv) != 2 or sys.argv[1] not in ("disable", "enable", "status", "posture"):
+    sys.exit("Usage: terminal9-networkctl {disable|enable|status|posture}")
+action = sys.argv[1]
+# The broker's mode socket is pane-unique and only reachable via the path
+# launch.py exports; there is no safe way to rediscover it from outside.
+path = os.environ.get("TERMINAL9_MODE_SOCK")
+if not path:
+    sys.exit("No active Terminal9 broker for this pane.")
+with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
+    try:
+        s.settimeout(5)
+        s.connect(path)
+    except OSError:
+        sys.exit("No active Terminal9 broker for this pane.")
+    peer_uid = struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+    if peer_uid != 0:
+        # Inside a user namespace (the sandbox), host root is unmapped and
+        # appears as the overflow uid 65534. The mode socket is still the
+        # pane's own broker — its path and ownership are fixed — so accept
+        # the overflow uid only when our uid_map is not the identity map.
+        try:
+            with open("/proc/self/uid_map", encoding="ascii") as f:
+                mapped = f.read().split()
+            in_userns = not (len(mapped) == 3 and mapped[0] == "0"
+                             and mapped[1] == "0" and mapped[2] == "4294967295")
+        except OSError:
+            in_userns = False
+        if not (in_userns and peer_uid == 65534):
+            sys.exit("Untrusted Terminal9 broker.")
+    # Inside a sandbox the pane owner may toggle the gate directly: the
+    # broker accepts the pane uid for sandbox panes (no sudo possible there).
+    in_sandbox = bool(os.environ.get("TERMINAL9_SANDBOX"))
+    if action not in ("status", "posture") and os.geteuid() != 0 and not in_sandbox:
+        s.close()
+        # sudo's env_reset strips TERMINAL9_MODE_SOCK; pass the resolved
+        # socket path through env(1) so the privileged re-exec still finds
+        # this pane's broker (the netns-inode fallback is wrong for cgroup
+        # panes, which share the host network namespace).
+        cmd = ["/usr/bin/env", f"TERMINAL9_MODE_SOCK={path}",
+               os.path.realpath(sys.argv[0]), action]
+        env = dict(os.environ, SUDO_ASKPASS="/usr/libexec/terminal9-network/askpass")
+        # The same privileged command with empty stdin is only an auth probe.
+        if subprocess.run(["/usr/bin/sudo","-kn","--",*cmd],stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode == 0:
+            sys.exit("Passwordless authorization refused; approval mode unchanged.")
+        sys.exit(subprocess.run(["/usr/bin/sudo","-A","-k","-p",f"Terminal9: {action} network approval for this pane (sudo password): ","--",*cmd],
+                                input=b"confirm\n",env=env).returncode)
+    if action not in ("status", "posture") and os.environ.get("SUDO_USER") and not sys.stdin.isatty():
+        if sys.stdin.buffer.readline(16) != b"confirm\n":
+            sys.exit(0)
+    s.send(action.encode("ascii"))
+    result = s.recv(32)
+    if result not in (b"enabled", b"disabled", b"private"):
+        sys.exit("The broker did not confirm a mode change.")
+    if action == "posture":
+        # Reported posture: enabled/disabled = gate state, private = a
+        # private pane (ungated, unlogged, inherited by spawned windows).
+        print(result.decode())
+    else:
+        print(f"Network approval {result.decode()} for this pane only.")

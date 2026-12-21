@@ -1,0 +1,7 @@
+#!/bin/sh
+# Bound at /commands/terminal9 inside sandbox panes (ahead of /usr/bin on
+# PATH) so the GUI binary's raw "cannot open display" warning never shows.
+echo "terminal9 is a GUI application and cannot run inside the sandbox:" >&2
+echo "there is no display server access by design." >&2
+echo "Run it from a regular pane or the Terminal9 menu instead." >&2
+exit 1

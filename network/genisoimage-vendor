@@ -1,0 +1,8 @@
+#!/bin/sh
+# Vendored genisoimage launcher: the deb ships genisoimage.real together with
+# a private copy of libmagic so systems without the genisoimage/libmagic1
+# packages can still build VM seed ISOs.
+vendor=/usr/libexec/terminal9/vendor
+LD_LIBRARY_PATH=$vendor/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export LD_LIBRARY_PATH
+exec "$vendor/bin/genisoimage.real" "$@"

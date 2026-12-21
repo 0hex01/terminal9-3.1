@@ -1,0 +1,144 @@
+#!/usr/bin/python3
+"""sysmon - tiny system monitor for poking around inside a Terminal9 sandbox.
+
+Stdlib only. Shows what the sandbox can and cannot see: its own PID
+namespace (only sandbox processes are listed), its private network
+namespace (usually just loopback, or nothing until 9sandbox-net on),
+and host kernel stats via /proc.
+
+Usage: sysmon [interval_seconds]   (default: refresh every 2s, Ctrl-C to quit)
+       sysmon --once               print one sample and exit
+"""
+import os
+import sys
+import time
+
+
+def read_kv(path):
+    out = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                parts = line.split(":", 1)
+                if len(parts) == 2:
+                    out[parts[0].strip()] = parts[1].strip()
+    except OSError:
+        pass
+    return out
+
+
+def cpu_times():
+    try:
+        with open("/proc/stat") as f:
+            f.readline()
+            parts = f.readline().split()[1:]
+        vals = [int(x) for x in parts[:8]]
+        idle = vals[3] + vals[4]  # idle + iowait
+        return sum(vals), idle
+    except (OSError, ValueError, IndexError):
+        return 0, 0
+
+
+def meminfo():
+    kv = read_kv("/proc/meminfo")
+    def kb(key):
+        try:
+            return int(kv.get(key, "0 kB").split()[0])
+        except (ValueError, IndexError):
+            return 0
+    total, avail = kb("MemTotal"), kb("MemAvailable")
+    return total, avail
+
+
+def disk_usage(path):
+    try:
+        st = os.statvfs(path)
+        total = st.f_blocks * st.f_frsize
+        free = st.f_bavail * st.f_frsize
+        return total, free
+    except OSError:
+        return 0, 0
+
+
+def processes():
+    rows = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/comm") as f:
+                comm = f.read().strip()
+            rows.append((int(pid), comm))
+        except OSError:
+            continue
+    return sorted(rows)
+
+
+def interfaces():
+    try:
+        with open("/proc/net/dev") as f:
+            lines = f.readlines()[2:]
+        return [line.split(":", 1)[0].strip() for line in lines if ":" in line]
+    except OSError:
+        return []
+
+
+def human(n):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024
+
+
+def sample(prev_cpu, interval):
+    total, idle = cpu_times()
+    dt, di = total - prev_cpu[0], idle - prev_cpu[1]
+    cpu_pct = 100.0 * (1 - di / dt) if dt > 0 else 0.0
+
+    mt, ma = meminfo()
+    mem_pct = 100.0 * (1 - ma / mt) if mt else 0.0
+
+    try:
+        with open("/proc/loadavg") as f:
+            load = " ".join(f.read().split()[:3])
+    except OSError:
+        load = "?"
+
+    dtot, dfree = disk_usage("/work")
+    procs = processes()
+    ifs = interfaces()
+
+    print("\033[2J\033[H" if sys.stdout.isatty() else "", end="")
+    print(f"=== sysmon @ {time.strftime('%H:%M:%S')} ===")
+    print(f"  cpu        {cpu_pct:5.1f}%   load {load}")
+    print(f"  memory     {mem_pct:5.1f}% used  ({human(mt - ma)} / {human(mt)})")
+    print(f"  /work      {human(dtot - dfree)} used / {human(dtot)} total")
+    print(f"  processes  {len(procs)} visible (private PID namespace)")
+    print(f"  interfaces {', '.join(ifs) if ifs else '(none)'}")
+    print("  top processes:")
+    for pid, comm in procs[:12]:
+        print(f"    {pid:>7}  {comm}")
+    if len(procs) > 12:
+        print(f"    ... and {len(procs) - 12} more")
+    return (total, idle)
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    once = "--once" in sys.argv
+    interval = float(args[0]) if args else 2.0
+    prev = cpu_times()
+    time.sleep(0.2)  # let the cpu delta accumulate
+    prev = cpu_times()
+    try:
+        while True:
+            prev = sample(prev, interval)
+            if once:
+                return
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print()
+
+
+if __name__ == "__main__":
+    main()

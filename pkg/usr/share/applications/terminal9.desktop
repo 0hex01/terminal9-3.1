@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal9
+GenericName=Terminal Emulator
+Exec=terminal9
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;

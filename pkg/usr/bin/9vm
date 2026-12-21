@@ -1,0 +1,72 @@
+#!/usr/bin/python3 -I
+import os
+import socket
+import sys
+
+commands = {"9private": {"on": b"P", "off": b"p", "status": b"?"},
+            "9clear": {"": b"C"}, "9sandbox": {"": b"S"}, "9vm": {"": b"M", "gui": b"G"},
+            "9vmopen": {"": b"Q"}, "9vmdelete": {"": b"X"},
+            "9vm-gui": {"": b"G"}, "9vmpause": {"": b"U"}, "9pause": {"": b"U"},
+            "vmpause": {"": b"U"}, "9vm-pause": {"": b"U"},
+            "9netns": {"": b"N", "off": b"n"},
+            "9sandbox-net": {k: ("net-"+k).encode() for k in ("on", "off", "status")},
+            "9save": {"": b"V"}, "9open": {"": b"O"}, "9delete": {"": b"D"}}
+name = os.path.basename(sys.argv[0])
+args = commands.get(name)
+if args is None:
+    sys.exit(name + " is not a Terminal9 pane command.")
+action = sys.argv[1] if len(sys.argv) == 2 else ""
+if len(sys.argv) > 2 or action not in args:
+    sys.exit("Usage: " + name + " " + "|".join(a for a in args if a))
+net = name == "9sandbox-net"
+try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET if net else socket.SOCK_STREAM) as sock:
+        sock.connect("/run/net" if net else os.environ["TERMINAL9_PANE_SOCKET"])
+        sock.sendall(args[action])
+        reply = sock.recv(256).decode()
+        if not reply:
+            sys.exit("Pane command did not complete.")
+        print(("Sandbox network: " if net else "") + reply)
+except (OSError, KeyError):
+    sys.exit("This command requires " + ("a sandboxed" if net else "an updated Terminal9") + " pane.")
+
+
+def conf_update(key, value):
+    # Persist user-visible pane state into the sandbox workspace conf so
+    # 9save/9open can restore it. Only runs inside a sandbox (the GUI sets
+    # TERMINAL9_SANDBOX_CONF); a missing or unwritable file is not an error.
+    path = os.environ.get("TERMINAL9_SANDBOX_CONF")
+    if not path:
+        return
+    try:
+        lines = []
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as handle:
+                lines = handle.read().splitlines()
+        out, done = [], False
+        for line in lines:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and stripped.startswith(key + "="):
+                out.append(f"{key}={value}")
+                done = True
+            else:
+                out.append(line)
+        if not done:
+            out.append(f"{key}={value}")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(out) + "\n")
+    except OSError:
+        pass
+
+
+if name == "9sandbox-net":
+    if reply.startswith("on"):
+        conf_update("net", "on")
+    elif reply.startswith("pending"):
+        conf_update("net", "pending")
+    elif reply.startswith("off"):
+        conf_update("net", "off")
+elif name == "9private":
+    tail = reply.rsplit(":", 1)[-1].strip()
+    if tail in ("on", "off"):
+        conf_update("private", tail)

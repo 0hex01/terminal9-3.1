@@ -1,0 +1,82 @@
+app-id: org.terminal9.Terminal9
+runtime: org.gnome.Platform
+runtime-version: "48"
+sdk: org.gnome.Sdk
+command: terminal9
+separate-locales: false
+
+# Terminal9 is a terminal emulator: it needs the display sockets, network,
+# and host filesystem to be useful. org.freedesktop.Flatpak enables
+# flatpak-spawn --host so users can escape to host commands. kvm is for the
+# 9vm QEMU feature (helpers must exist on the host to actually use it).
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=network
+  - --filesystem=host
+  - --talk-name=org.freedesktop.Flatpak
+  - --device=kvm
+
+# The binary resolves resources via /proc/self/exe/../share/terminal9, and the
+# spawned shell needs TERMINAL9_RESOURCE_ROOT to find plugins/blesh.
+env:
+  TERMINAL9_RESOURCE_ROOT: /app/share/terminal9
+
+cleanup:
+  - /include
+  - "*.la"
+  - "*.a"
+
+modules:
+  # VTE is not part of org.gnome.Platform; GNOME Terminal flatpaks build it
+  # from source the same way.
+  - name: vte
+    buildsystem: meson
+    config-opts:
+      - -Dgtk3=true
+      - -Dgtk4=false
+      - -Ddocs=false
+      - -Dgir=false
+      - -Dvapi=false
+      - -D_systemd=false
+    sources:
+      - type: archive
+        url: https://download.gnome.org/sources/vte/0.80/vte-0.80.3.tar.xz
+        sha256: 2e596fd3fbeabb71531662224e71f6a2c37f684426136d62854627276ef4f699
+
+  - name: terminal9
+    buildsystem: simple
+    # Mirrors `make install PREFIX=/app`, minus the privileged helpers that
+    # install to /usr/libexec — those paths are read-only inside
+    # flatpak-builder and cannot function inside the sandbox anyway.
+    build-commands:
+      - make terminal9
+      - install -Dm755 terminal9 /app/bin/terminal9
+      - >-
+        for name in 9private 9clear 9sandbox 9vm 9vmopen 9vmdelete 9netns
+        9sandbox-net 9save 9open 9delete; do
+          install -Dm755 network/pane-command "/app/bin/$name";
+        done
+      - install -Dm755 shell/9ram /app/bin/9ram
+      - install -Dm755 shell/9paste /app/bin/9paste
+      - install -Dm755 shell/9gui /app/bin/9gui
+      - install -Dm755 shell/9history /app/bin/9history
+      - install -Dm755 shell/9help /app/bin/9help
+      - install -Dm755 shell/9signed-on /app/bin/9signed-on
+      - install -Dm755 shell/9signed-off /app/bin/9signed-off
+      - install -Dm755 shell/9signed-status /app/bin/9signed-status
+      - install -Dm644 shell/terminal9.bashrc /app/share/terminal9/terminal9.bashrc
+      - install -Dm644 shell/terminal9-plugins.bash /app/share/terminal9/terminal9-plugins.bash
+      - install -Dm644 shell/history.bash /app/share/terminal9/history.bash
+      - install -Dm644 shell/terminal9_shell_logo.png /app/share/terminal9/terminal9_shell_logo.png
+      - cp -R shell/blesh /app/share/terminal9/
+      - install -d /app/share/terminal9/plugins
+      - install -m644 plugins/example.bash plugins/README.md /app/share/terminal9/plugins/
+      - install -Dm644 plugins/terminal9-native-plugin.h /app/include/terminal9/terminal9-native-plugin.h
+      - install -d /app/share/terminal9/sandboxes
+      - cp -R examples/sandbox /app/share/terminal9/sandboxes/example
+      - install -Dm644 pkg/usr/share/applications/terminal9.desktop /app/share/applications/org.terminal9.Terminal9.desktop
+    sources:
+      - type: dir
+        path: ..
