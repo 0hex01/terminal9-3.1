@@ -516,6 +516,34 @@ def sandbox_command(mode, ui, workspace=None):
     args.extend(["--ro-bind-try", "/usr/bin/terminal9-networkctl",
                  "/commands/terminal9-networkctl"])
     args.extend(["--ro-bind-try", LIB+"/terminal9-block", "/commands/terminal9"])
+    # Plugin support: bind the user's persistent plugin directory read-only
+    # and use the Bash plugin loader as the pane's rcfile so installed
+    # plugins load at pane start. Read-only because installs and deletes are
+    # host-pane operations — the sandbox must not mutate the host's plugin
+    # configuration.
+    host_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
+        os.path.expanduser("~"), ".config")
+    args.extend(["--ro-bind-try", os.path.join(host_cfg, "terminal9", "plugins"),
+                 "/work/.config/terminal9/plugins"])
+    plugin_loader = None
+    candidates = []
+    for root in (os.environ.get("TERMINAL9_RESOURCE_ROOT"),
+                 os.environ.get("TERMINAL9_SOURCE_ROOT")):
+        if root:
+            candidates.append(os.path.join(root, "terminal9-plugins.bash"))
+            candidates.append(os.path.join(root, "shell", "terminal9-plugins.bash"))
+    candidates += [os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                                os.pardir, "shell", "terminal9-plugins.bash"),
+                   "/usr/share/terminal9/terminal9-plugins.bash"]
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            plugin_loader = candidate
+            break
+    bash_mode = "--noprofile --norc"
+    if plugin_loader:
+        args.extend(["--ro-bind-try", plugin_loader,
+                     "/commands/terminal9-plugins.bash"])
+        bash_mode = "--noprofile --rcfile /commands/terminal9-plugins.bash"
     share_host = os.path.join(workspace, "share") if have_ws else ""
     args.extend(["--setenv", "HOME", "/work", "--setenv", "PATH", "/commands:/bin:/usr/bin",
                  "--setenv", "TERM", "xterm-256color", "--setenv", "HISTFILE", "/dev/null",
@@ -528,8 +556,11 @@ def sandbox_command(mode, ui, workspace=None):
                  # The broker's mode socket is bound at /run/net inside the
                  # sandbox; point the ctl helper at it so `status` works.
                  "--setenv", "TERMINAL9_MODE_SOCK", "/run/net",
+                 # The regular pane's plugin scan also covers the resource
+                 # root; /usr is already bound read-only inside.
+                 "--setenv", "TERMINAL9_RESOURCE_ROOT", "/usr/share/terminal9",
                  "--remount-ro", "/", "--chdir", "/work", "--",
-                 "/usr/bin/script", "-qefc", sandbox_banner(has_share) + "exec /bin/bash --noprofile --norc -i",
+                 "/usr/bin/script", "-qefc", sandbox_banner(has_share) + "exec /bin/bash " + bash_mode + " -i",
                  "/dev/null"])
     return args
 
