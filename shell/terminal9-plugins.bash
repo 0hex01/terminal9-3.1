@@ -383,3 +383,50 @@ delete() {
     printf 'Deleted %s and its registered files/data. Current-shell definitions remain until this pane closes.\n' \
         "${target##*/}"
 }
+
+# Plugins installed after this pane started (apt packages, or `plugin` run
+# in another pane) do not appear until the plugins directory is rescanned.
+# The loader only runs at pane start, so watch the directory's mtime from
+# PROMPT_COMMAND and source newly appeared loaders automatically.
+_terminal9_plugin_seen_extra=()
+_terminal9_plugin_dir_stamp=
+_terminal9_plugin_refresh() {
+    local dir=${XDG_CONFIG_HOME:-$HOME/.config}/terminal9/plugins
+    local stamp file loaded_file seen
+    [[ -d $dir && ! -L $dir ]] || return 0
+    stamp=$(stat -c %Y "$dir" 2>/dev/null) || return 0
+    [[ $stamp == "$_terminal9_plugin_dir_stamp" ]] && return 0
+    _terminal9_plugin_dir_stamp=$stamp
+    for file in "$dir"/*.bash; do
+        [[ -f $file && -r $file && ! -L $file ]] || continue
+        seen=0
+        for loaded_file in "${TERMINAL9_LOADED_PLUGINS[@]}" \
+                           "${_terminal9_plugin_seen_extra[@]}"; do
+            [[ $loaded_file == "$file" ]] && { seen=1; break; }
+        done
+        (( seen )) && continue
+        _terminal9_plugin_seen_extra+=("$file")
+        if source "$file"; then
+            TERMINAL9_LOADED_PLUGINS+=("$file")
+            printf 'Terminal9: loaded plugin: %s\n' "${file##*/}"
+        else
+            printf 'Terminal9: plugin failed to load: %s\n' "$file" >&2
+        fi
+    done
+}
+_terminal9_plugin_refresh
+
+if declare -p PROMPT_COMMAND 2>/dev/null | grep -q '^declare \-a'; then
+    PROMPT_COMMAND+=(_terminal9_plugin_refresh)
+else
+    PROMPT_COMMAND="_terminal9_plugin_refresh${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+fi
+
+reload() {
+    if [[ $# != 1 || $1 != plugins ]]; then
+        printf 'Usage: reload plugins\n' >&2
+        return 2
+    fi
+    _terminal9_plugin_dir_stamp=
+    _terminal9_plugin_refresh
+}
